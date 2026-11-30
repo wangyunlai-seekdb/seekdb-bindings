@@ -1,0 +1,64 @@
+name: seekdb PR 2762 startup guard
+
+on:
+  push:
+    branches: [codex/seekdb-pr2762-startup-2e5706551]
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: 2e57065516ab310b955585df3a0f7b204eca063e
+
+jobs:
+  apple:
+    name: ${{ matrix.name }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64 startup guard
+            sdk: macosx
+          - name: iOS arm64 simulator startup guard
+            sdk: iphonesimulator
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Extract the reviewed startup guard
+        run: |
+          test "$(uname -m)" = arm64
+          git init -q -b main source
+          git -C source remote add origin https://github.com/oceanbase/seekdb.git
+          git -C source config remote.origin.promisor true
+          git -C source config remote.origin.partialclonefilter blob:none
+          git -C source fetch -q --no-tags --depth=1 --filter=blob:none origin "$SOURCE_SHA"
+          git -C source update-ref refs/heads/main FETCH_HEAD
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          python3 prepare.py source "$SOURCE_SHA" generated.cpp
+      - name: Run on macOS
+        if: matrix.sdk == 'macosx'
+        run: |
+          xcrun clang++ -std=c++17 -O2 -pthread generated.cpp -o probe
+          ./probe 2>&1 | tee probe.log
+          grep '^PASS startup stack checks$' probe.log
+      - name: Run on the iOS Simulator
+        if: matrix.sdk == 'iphonesimulator'
+        run: |
+          sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          xcrun --sdk iphonesimulator clang++ -std=c++17 -O2 -pthread \
+            -target arm64-apple-ios18.0-simulator -isysroot "$sdk" generated.cpp -o probe
+          codesign --force --sign - probe
+          device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; phones=[x for r,xs in sorted(d.items(), reverse=True) if ".iOS-" in r for x in xs if "iPhone" in x["name"]]; p=next((x for x in phones if x["state"]=="Booted"), phones[0]); print(p["udid"])')
+          if ! xcrun simctl getenv "$device" SIMULATOR_RUNTIME_VERSION >/dev/null 2>&1; then
+            xcrun simctl boot "$device"
+          fi
+          xcrun simctl bootstatus "$device" -b
+          xcrun simctl getenv "$device" SIMULATOR_RUNTIME_VERSION
+          xcrun simctl spawn "$device" "$PWD/probe" 2>&1 | tee probe.log
+          grep '^PASS startup stack checks$' probe.log
